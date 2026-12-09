@@ -601,3 +601,27 @@ Includes everything in 2.7.0.
   reminder record, its validation (`sanitize.clean_reminder`) and the
   export/import, and editing a reminder leaves its pause alone. The dispatcher
   skips the database write for a paused one-off, so a long pause costs nothing.
+
+## Warning when the connection drops
+
+- **FEATURE:** Autosave no longer fails quietly. When a save can't get through
+  (network or server down, a request that times out, a proxy answering 5xx, or
+  an expired session) a banner appears at the top of the page, the dot in the
+  rail turns red and the tab title gets a warning mark, while the unsaved
+  changes stay in the open tab. They are sent again by themselves as soon as
+  the connection is back: on a retry timer (2 s, backing off to every 30 s),
+  when the browser reports it is online, when the tab is focused again, or
+  with **Retry now**. A light check every 30 s while the tab is visible spots a
+  dead connection before you edit anything, and a "Back online" note confirms
+  when everything is saved.
+- **FEATURE:** An expired session is told apart from an outage: the banner
+  offers **Sign in** (opens the login page in a new tab) and the changes save
+  once you are signed in again. A server that refuses the data (any other 4xx)
+  is reported with its error code instead of being retried in a loop.
+- **FEATURE:** Closing or refreshing the page, or logging out, while changes
+  can't be saved now asks first instead of discarding them.
+- **BUGFIX:** Refreshing or closing the tab within a moment of an edit lost it.
+  The last-gasp save used `sendBeacon`, which can only POST, but `/api/state`
+  takes PUT, so the server answered 405. It is now a `fetch` with `keepalive`.
+- **BUGFIX:** Saving or deleting a scheduled ntfy reminder while offline now
+  says the connection was lost instead of doing nothing.

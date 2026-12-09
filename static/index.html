@@ -170,6 +170,18 @@ nav .spacer{margin-top:auto}
 #saveDot{width:9px;height:9px;border-radius:50%;background:var(--ok);display:block;margin:0 0 4px;
   box-shadow:0 0 10px var(--ok);transition:background .3s,box-shadow .3s}
 #saveDot.dirty{background:var(--accent);box-shadow:0 0 10px var(--accent)}
+#saveDot.offline{background:var(--danger);box-shadow:0 0 12px var(--danger);animation:pulse 1.2s infinite}
+@media (prefers-reduced-motion:reduce){#saveDot.offline{animation:none}}
+
+/* ---- connection banner: first thing in the sticky top bar, so it stays in view while you scroll ---- */
+#connBar{display:flex;align-items:center;gap:6px 14px;flex-wrap:wrap;margin-bottom:10px;padding:11px 16px;border-radius:20px;
+  font-size:13.5px;line-height:1.4;color:var(--text);box-shadow:var(--shadow);
+  background:color-mix(in srgb,var(--danger) 16%,var(--surface-strong));border:1px solid var(--danger)}
+#connBar[hidden]{display:none}
+#connBar.good{background:color-mix(in srgb,var(--ok) 14%,var(--surface-strong));border-color:var(--ok)}
+#connBar .msg{flex:1 1 260px;min-width:0}
+#connBar .acts{display:flex;gap:8px;flex:none}
+#connBar button[hidden]{display:none}
 
 /* ---- stage: header bar + content ---- */
 .stage{grid-column:2;min-width:0}
@@ -740,6 +752,10 @@ main.split .setMenuItem{width:auto;flex:none;white-space:nowrap;margin:0}
 </nav>
 <div class="stage">
 <div id="topbar">
+<div id="connBar" role="alert" hidden>
+  <span class="msg" id="connMsg"></span>
+  <span class="acts"><button id="connLogin" class="primary" hidden>Sign in</button><button id="connRetry">Retry now</button></span>
+</div>
 <div id="strip">
   <span class="dot"></span>
   <span id="elapsed" class="lcd">00:00</span>
@@ -1054,28 +1070,113 @@ function markDirty(){
   dirty = true; $("#saveDot").classList.add("dirty");
   clearTimeout(saveT); saveT = setTimeout(persist, 600);
 }
+
+/* ---- saving ----
+   Autosave never fails quietly. syncState is one of
+     ok        the last save or check got through
+     offline   no answer (network down, server down, timed out) or a 5xx / 408 / 429
+     auth      the session is gone: the server answers with a redirect to /login (or 401 / 403)
+     rejected  the server answered but refused the data (any other 4xx), so sending it again won't help
+   While it is anything but "ok", S stays in this tab, the banner and the red dot say so, and the whole of S is sent
+   again the moment a check gets through: on a backoff timer, when the browser reports it is back online, when the tab
+   regains focus, or when you press Retry now. */
+const API_TIMEOUT = 20000, HEARTBEAT_MS = 30000, RETRY_MS = [2000, 4000, 8000, 15000, 30000];
+let syncState = "ok", syncCode = 0, retryT = null, retryN = 0, recoverT = null, checking = false, lastCheck = 0;
+const baseTitle = document.title;
+
+// redirect:"manual" so a bounce to the login page shows up as itself, not as a 200 for the login form.
+const sameOrigin = (extra) => ({redirect:"manual", cache:"no-store", signal:AbortSignal.timeout(API_TIMEOUT), ...extra});
+const verdict = r => (r.type === "opaqueredirect" || r.redirected || r.status === 401 || r.status === 403) ? "auth"
+  : r.ok ? "ok"
+  : (r.status >= 500 || r.status === 408 || r.status === 429) ? "offline" : "rejected";
+
+const connText = () => syncState === "auth"
+  ? "You've been signed out, so your changes can't be saved. Sign in again (it opens in a new tab), then come back to this tab and they'll save automatically."
+  : syncState === "rejected"
+  ? "The server refused to save your changes" + (syncCode ? " (error " + syncCode + ")" : "") + ". They're still in this tab but not stored yet, so please don't close or refresh it."
+  : "Connection lost. Your changes are kept in this tab and will save automatically as soon as it's back. Please don't close or refresh the page until then.";
+
+// arg: the HTTP status for a bad state, or the good-news message (shown for a few seconds) when going back to "ok".
+function setSync(st, arg){
+  syncState = st; syncCode = st === "ok" ? 0 : (arg || 0);
+  const bad = st !== "ok", bar = $("#connBar");
+  $("#saveDot").classList.toggle("offline", bad);
+  $("#saveDot").title = bad ? "Not saved - see the message at the top" : "save state";
+  document.title = (bad ? "⚠ " : "") + baseTitle;
+  clearTimeout(recoverT);
+  $("#connLogin").hidden = st !== "auth";
+  $("#connRetry").hidden = !bad;
+  if(bad){ bar.className = ""; $("#connMsg").textContent = connText(); bar.hidden = false; }
+  else if(arg){
+    bar.className = "good"; $("#connMsg").textContent = arg; bar.hidden = false;
+    recoverT = setTimeout(() => { bar.hidden = true; }, 6000);
+  } else bar.hidden = true;
+}
+function scheduleRetry(){
+  clearTimeout(retryT);
+  if(syncState === "rejected") return;   // the same data would get the same answer; the next edit or Retry now tries again
+  retryT = setTimeout(checkConnection, RETRY_MS[Math.min(retryN++, RETRY_MS.length - 1)]);
+}
+
 let _persistPromise = null;
 async function persist(){
+  const waited = !!_persistPromise;
   while(_persistPromise) await _persistPromise;   // don't overlap writes - wait for one already in flight first
+  // the write we waited for already covered this, or it just failed and a retry is already lined up
+  if(!dirty || (waited && syncState !== "ok")) return;
   const snapshot = JSON.stringify(S);
   _persistPromise = (async () => {
+    let v = "offline", code = 0;
     try {
-      const r = await fetch("/api/state",{method:"PUT",headers:{"Content-Type":"application/json"},body:snapshot});
-      if(!r.ok) throw new Error("save failed "+r.status);
-      // only clear the flag if nothing changed while this write was in flight
-      if(JSON.stringify(S) === snapshot){ dirty = false; $("#saveDot").classList.remove("dirty"); }
-    } catch(e){
-      // leave dirty set so a later markDirty/persist retries; surface nothing intrusive
+      const r = await fetch("/api/state", sameOrigin({method:"PUT", headers:{"Content-Type":"application/json"}, body:snapshot}));
+      v = verdict(r); code = r.status;
+    } catch(e){ /* never reached the server, or timed out */ }
+    try {
+      if(v === "ok"){
+        // only clear the flag if nothing changed while this write was in flight
+        if(JSON.stringify(S) === snapshot){ dirty = false; $("#saveDot").classList.remove("dirty"); }
+        const was = syncState;
+        retryN = 0; clearTimeout(retryT);
+        if(was !== "ok") setSync("ok", was === "rejected" ? "Your changes have been saved." : "Back online - your changes have been saved.");
+      } else { setSync(v, code); scheduleRetry(); }   // dirty stays set
     } finally {
       _persistPromise = null;
     }
   })();
   return _persistPromise;
 }
+// Is the server there, and are we still signed in? Resolves to "ok", "offline" or "auth".
+async function probe(){
+  try {
+    const v = verdict(await fetch("/api/whoami", sameOrigin()));
+    return v === "rejected" ? "ok" : v;   // it answered, so it is reachable
+  } catch(e){ return "offline"; }
+}
+// The one place every trigger lands: the heartbeat, the retry timer, online / focus events and the Retry now button.
+async function checkConnection(){
+  if(checking) return;
+  checking = true; lastCheck = Date.now(); clearTimeout(retryT);
+  const btn = $("#connRetry"); btn.disabled = true; btn.textContent = "Trying...";
+  try {
+    const v = await probe();
+    if(v !== "ok"){ setSync(v); scheduleRetry(); }
+    else if(dirty) await persist();                  // reports its own success or failure
+    else if(syncState !== "ok"){ retryN = 0; setSync("ok", "Back online."); }
+  } finally { checking = false; btn.disabled = false; btn.textContent = "Retry now"; }
+}
+// Last-gasp save while the page is closing. fetch + keepalive: sendBeacon can only POST, and /api/state takes PUT.
 function persistBeacon(){
-  try { navigator.sendBeacon("/api/state", new Blob([JSON.stringify(S)], {type:"application/json"})); }
+  try { fetch("/api/state", {method:"PUT", headers:{"Content-Type":"application/json"}, body:JSON.stringify(S), keepalive:true}).catch(()=>{}); }
   catch(e){}
 }
+setInterval(() => { if(document.visibilityState === "visible" && syncState === "ok" && !_persistPromise) checkConnection(); }, HEARTBEAT_MS);
+const recheck = () => { if(Date.now() - lastCheck > 3000) checkConnection(); };
+window.addEventListener("online", () => checkConnection());
+window.addEventListener("offline", () => { setSync("offline"); scheduleRetry(); });
+window.addEventListener("focus", recheck);
+document.addEventListener("visibilitychange", () => { if(document.visibilityState === "visible") recheck(); });
+$("#connRetry").onclick = () => { retryN = 0; checkConnection(); };
+$("#connLogin").onclick = () => { window.open("/login", "_blank", "noopener"); };
 
 /* ================= helpers ================= */
 const hmNow = () => { const d=new Date(); return pad(d.getHours())+":"+pad(d.getMinutes()); };
@@ -2564,7 +2665,9 @@ function renderRemList(){
     row.querySelector("[data-edit]").onclick = () => remLoadInto(r);
     row.querySelector("[data-del]").onclick = async () => {
       if(!confirm("Delete this reminder?")) return;
-      const resp = await fetch("/api/reminders/"+r.id, {method:"DELETE"});
+      let resp;
+      try { resp = await fetch("/api/reminders/"+r.id, {method:"DELETE"}); }
+      catch(e){ remStatus("Delete failed - connection lost", true); return; }
       if(!resp.ok){ remStatus("Delete failed", true); return; }
       if(remEditing===r.id) remFormReset();
       await loadReminders(); renderRemList();
@@ -2693,8 +2796,10 @@ $("#remSave").onclick = async () => {
     days: useDays ? picked : null,
     tz: useDays ? Intl.DateTimeFormat().resolvedOptions().timeZone : null };
   const url = remEditing ? "/api/reminders/"+remEditing : "/api/reminders";
-  const r = await fetch(url, {method: remEditing?"PUT":"POST",
-    headers:{"Content-Type":"application/json"}, body: JSON.stringify(payload)});
+  let r;
+  try { r = await fetch(url, {method: remEditing?"PUT":"POST",
+    headers:{"Content-Type":"application/json"}, body: JSON.stringify(payload)}); }
+  catch(e){ remStatus("Save failed - connection lost. Your reminder is still in the form; try again once you're back online.", true); return; }
   const j = await r.json().catch(()=>({}));
   if(!r.ok){ remStatus(j.error || "Save failed", true); return; }
   // The server moves a first fire that lands on an unticked day; say so.
@@ -3595,9 +3700,15 @@ window.addEventListener("resize", () => {
   }, 150);
 });
 
-window.addEventListener("beforeunload", () => { if(dirty) persistBeacon(); });
+window.addEventListener("beforeunload", e => {
+  // Saves are failing (or the browser says it's offline): the browser's own "Leave site?" prompt is the last chance
+  // to keep these changes. Otherwise a quick last-gasp save is enough.
+  if(dirty && (syncState !== "ok" || !navigator.onLine)){ e.preventDefault(); e.returnValue = ""; return; }
+  if(dirty) persistBeacon();
+});
 async function logout(){
   if(dirty) await persist();  // don't lose in-flight edits
+  if(dirty && !confirm("Your latest changes couldn't be saved. Log out anyway and lose them?")) return;
   const { token } = await (await fetch("/api/csrf-token")).json();
   await fetch("/logout", { method: "POST", headers: { "X-CSRFToken": token } });
   location.href = "/login";
