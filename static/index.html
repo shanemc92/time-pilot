@@ -1077,20 +1077,41 @@ function markDirty(){
      offline   no answer (network down, server down, timed out) or a 5xx / 408 / 429
      auth      the session is gone: the server answers with a redirect to /login (or 401 / 403)
      rejected  the server answered but refused the data (any other 4xx), so sending it again won't help
+     foreign   something answered 2xx that isn't TimePilot (a captive portal, DNS filter or proxy page in its place)
+     slow      no answer yet after a few seconds (a name lookup or connection that is hanging); settles into one of the above
    While it is anything but "ok", S stays in this tab, the banner and the red dot say so, and the whole of S is sent
    again the moment a check gets through: on a backoff timer, when the browser reports it is back online, when the tab
    regains focus, or when you press Retry now. */
-const API_TIMEOUT = 20000, HEARTBEAT_MS = 30000, RETRY_MS = [2000, 4000, 8000, 15000, 30000];
+const API_TIMEOUT = 20000, PROBE_TIMEOUT = 10000, SLOW_MS = 4000, HEARTBEAT_MS = 15000, RETRY_MS = [2000, 4000, 8000, 15000, 30000];
 let syncState = "ok", syncCode = 0, retryT = null, retryN = 0, recoverT = null, checking = false, lastCheck = 0;
 const baseTitle = document.title;
 
-// redirect:"manual" so a bounce to the login page shows up as itself, not as a 200 for the login form.
-const sameOrigin = (extra) => ({redirect:"manual", cache:"no-store", signal:AbortSignal.timeout(API_TIMEOUT), ...extra});
-const verdict = r => (r.type === "opaqueredirect" || r.redirected || r.status === 401 || r.status === 403) ? "auth"
-  : r.ok ? "ok"
-  : (r.status >= 500 || r.status === 408 || r.status === 429) ? "offline" : "rejected";
+// One request to our own server, with three guards. redirect:"manual": a bounce to the login page shows up as itself,
+// not as a 200 for the login form. A hard timeout. And a "slow" warning when there is no answer after SLOW_MS: a name
+// lookup or connection that hangs looks exactly like a normal save for as long as the browser takes to give up.
+// Resolves to {r, j}: the response and, for a 2xx JSON answer, its body. Rejects if nothing came back.
+async function callApi(url, opts, timeout){
+  const ac = new AbortController();
+  const slow = setTimeout(() => { if(syncState === "ok") setSync("slow"); }, SLOW_MS);
+  const dead = setTimeout(() => ac.abort(), timeout);
+  try {
+    const r = await fetch(url, {redirect:"manual", cache:"no-store", ...opts, signal:ac.signal});
+    const j = r.ok && /json/.test(r.headers.get("content-type") || "") ? await r.json().catch(() => null) : null;
+    return {r, j};
+  } finally { clearTimeout(slow); clearTimeout(dead); }
+}
+// What an answer means. good(j) says what a real TimePilot answer looks like, so a 200 from anything else is "foreign".
+function verdict({r, j}, good){
+  if(r.type === "opaqueredirect" || r.status === 401 || r.status === 403) return "auth";
+  if(r.ok) return good(j) ? "ok" : "foreign";
+  return (r.status >= 500 || r.status === 408 || r.status === 429) ? "offline" : "rejected";
+}
 
-const connText = () => syncState === "auth"
+const connText = () => syncState === "slow"
+  ? "Can't reach the server yet - still trying. Your changes are kept in this tab, so please don't close or refresh the page."
+  : syncState === "foreign"
+  ? "Something other than TimePilot is answering at this address (a captive portal, DNS filter or proxy page?), so your changes can't be saved. They're kept in this tab and will save automatically once the real server is reachable. Please don't close or refresh the page until then."
+  : syncState === "auth"
   ? "You've been signed out, so your changes can't be saved. Sign in again (it opens in a new tab), then come back to this tab and they'll save automatically."
   : syncState === "rejected"
   ? "The server refused to save your changes" + (syncCode ? " (error " + syncCode + ")" : "") + ". They're still in this tab but not stored yet, so please don't close or refresh it."
@@ -1128,8 +1149,8 @@ async function persist(){
   _persistPromise = (async () => {
     let v = "offline", code = 0;
     try {
-      const r = await fetch("/api/state", sameOrigin({method:"PUT", headers:{"Content-Type":"application/json"}, body:snapshot}));
-      v = verdict(r); code = r.status;
+      const a = await callApi("/api/state", {method:"PUT", headers:{"Content-Type":"application/json"}, body:snapshot}, API_TIMEOUT);
+      v = verdict(a, j => j && j.ok === true); code = a.r.status;
     } catch(e){ /* never reached the server, or timed out */ }
     try {
       if(v === "ok"){
@@ -1137,7 +1158,7 @@ async function persist(){
         if(JSON.stringify(S) === snapshot){ dirty = false; $("#saveDot").classList.remove("dirty"); }
         const was = syncState;
         retryN = 0; clearTimeout(retryT);
-        if(was !== "ok") setSync("ok", was === "rejected" ? "Your changes have been saved." : "Back online - your changes have been saved.");
+        if(was !== "ok") setSync("ok", was === "slow" ? "" : was === "rejected" ? "Your changes have been saved." : "Back online - your changes have been saved.");
       } else { setSync(v, code); scheduleRetry(); }   // dirty stays set
     } finally {
       _persistPromise = null;
@@ -1145,11 +1166,11 @@ async function persist(){
   })();
   return _persistPromise;
 }
-// Is the server there, and are we still signed in? Resolves to "ok", "offline" or "auth".
+// Is TimePilot there, and are we still signed in? Resolves to "ok", "offline", "auth" or "foreign".
 async function probe(){
   try {
-    const v = verdict(await fetch("/api/whoami", sameOrigin()));
-    return v === "rejected" ? "ok" : v;   // it answered, so it is reachable
+    const v = verdict(await callApi("/api/whoami", {}, PROBE_TIMEOUT), j => j && typeof j.username === "string");
+    return v === "rejected" ? "foreign" : v;   // /api/whoami never answers any other 4xx, so whatever did isn't us
   } catch(e){ return "offline"; }
 }
 // The one place every trigger lands: the heartbeat, the retry timer, online / focus events and the Retry now button.
@@ -1161,7 +1182,7 @@ async function checkConnection(){
     const v = await probe();
     if(v !== "ok"){ setSync(v); scheduleRetry(); }
     else if(dirty) await persist();                  // reports its own success or failure
-    else if(syncState !== "ok"){ retryN = 0; setSync("ok", "Back online."); }
+    else if(syncState !== "ok"){ retryN = 0; setSync("ok", syncState === "slow" ? "" : "Back online."); }
   } finally { checking = false; btn.disabled = false; btn.textContent = "Retry now"; }
 }
 // Last-gasp save while the page is closing. fetch + keepalive: sendBeacon can only POST, and /api/state takes PUT.

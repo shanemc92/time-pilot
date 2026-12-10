@@ -611,9 +611,15 @@ Includes everything in 2.7.0.
   changes stay in the open tab. They are sent again by themselves as soon as
   the connection is back: on a retry timer (2 s, backing off to every 30 s),
   when the browser reports it is online, when the tab is focused again, or
-  with **Retry now**. A light check every 30 s while the tab is visible spots a
+  with **Retry now**. A light check every 15 s while the tab is visible spots a
   dead connection before you edit anything, and a "Back online" note confirms
   when everything is saved.
+- **FEATURE:** Trouble that doesn't announce itself is caught too, such as a
+  device that can no longer resolve the server's name (the browser still
+  reports "online"). A save or check with no answer after 4 s shows "Can't reach
+  the server yet - still trying" instead of looking like a normal save while the
+  browser waits out its lookup timeout, then settles into "Connection lost" or
+  clears quietly if the answer does arrive.
 - **FEATURE:** An expired session is told apart from an outage: the banner
   offers **Sign in** (opens the login page in a new tab) and the changes save
   once you are signed in again. A server that refuses the data (any other 4xx)
@@ -625,3 +631,8 @@ Includes everything in 2.7.0.
   takes PUT, so the server answered 405. It is now a `fetch` with `keepalive`.
 - **BUGFIX:** Saving or deleting a scheduled ntfy reminder while offline now
   says the connection was lost instead of doing nothing.
+- **BUGFIX:** A save was counted as successful for any 2xx answer, so a captive
+  portal, filtering DNS or proxy page answering in place of the server made the
+  unsaved marker clear while nothing was stored. A save now only counts when
+  the server's own JSON reply (`{"ok": true}`) comes back, and anything else
+  is reported as "Something other than TimePilot is answering at this address".
